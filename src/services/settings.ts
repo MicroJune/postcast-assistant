@@ -134,3 +134,18 @@ export async function getModelMirrorBase(): Promise<string> {
   const mirror = (await Storage.getItem(KEYS.mirror)) as ModelMirror | null;
   return MIRROR_BASES[mirror ?? DEFAULTS.mirror];
 }
+
+export function getMirrorBase(mirror: ModelMirror): string {
+  return MIRROR_BASES[mirror];
+}
+
+// First-launch onboarding (welcome card offering the model download). The flag
+// is also set silently for existing users who already configured an engine, so
+// they never see the card.
+export async function getOnboardingDone(): Promise<boolean> {
+  return (await Storage.getItem('settings_onboarding_done')) === 'true';
+}
+
+export async function setOnboardingDone(): Promise<void> {
+  await Storage.setItem('settings_onboarding_done', 'true');
+}

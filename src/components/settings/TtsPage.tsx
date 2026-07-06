@@ -62,7 +62,7 @@ export default function TtsPage({
               placeholder="粘贴 API Key,输入完自动保存"
               value={volcKey}
               onSave={onSaveVolcKey}
-              hint="获取方式:console.volcengine.com/speech/app 创建应用并开通「语音合成大模型」。"
+              hint={'获取方式:console.volcengine.com/speech/app 创建应用并开通「语音合成大模型」。\n\n安全建议:用只授予语音权限的 IAM 子账号创建 Key,并在控制台设置用量告警。Key 只保存在手机的安全存储中,不会上传。'}
             />
           )}
         </>

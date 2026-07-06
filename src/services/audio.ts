@@ -13,6 +13,7 @@ import { useAudioFilesStore } from '../store/audioFilesStore';
 import { usePreviewStore } from '../store/previewStore';
 import { updateAudioFilePosition, getAudioFile } from '../db/queries/audioFiles';
 import { findSentenceBounds } from './sentenceLocator';
+import { resolveAdjacentFile } from './playlistNavigation';
 import { log } from '../utils/logger';
 
 // ─── Singleton sound instance ─────────────────────────────────────────────────
@@ -151,6 +152,38 @@ export function setOnTrackEnd(fn: (() => void) | null): void {
   _onTrackEnd = fn;
 }
 
+// Registered by the Content View so lock-screen / notification prev/next buttons
+// map to the same file navigation as the in-app prev/next buttons. When it's NOT
+// registered (Content View closed, only the MiniPlayerBar visible), the fallback
+// below handles the command instead.
+let _onRemoteCommand: ((command: 'next' | 'previous') => void) | null = null;
+export function setOnRemoteCommand(fn: ((command: 'next' | 'previous') => void) | null): void {
+  _onRemoteCommand = fn;
+}
+
+// Subscription for the patched 'remoteCommand' event; torn down in unloadAudio().
+let _remoteCommandSubscription: EventSubscription | null = null;
+
+/**
+ * Background prev/next: loads the adjacent file in the current file's category and
+ * auto-plays it, updating the store so the MiniPlayerBar reflects the new track.
+ * Used when no screen-level handler is registered (i.e. the Content View is not
+ * open). Mirrors the Content View's auto-advance semantics (play from the top).
+ */
+async function advanceToAdjacentFileInBackground(dir: 1 | -1): Promise<void> {
+  const activeId = usePlaybackStore.getState().activeAudioFileId;
+  if (activeId === null) return;
+  const target = await resolveAdjacentFile(activeId, dir);
+  if (!target || !target.uri) return;
+  try {
+    await usePlaybackStore.getState().loadTranscript(target.id);
+    await loadAudio(target.uri, target.id, target.title);
+    await play();
+  } catch (e) {
+    log.warn('audio', `background ${dir === 1 ? 'next' : 'previous'} track failed`, e instanceof Error ? e.message : String(e));
+  }
+}
+
 // ─── Load / unload ────────────────────────────────────────────────────────────
 
 // Android 13+ needs the POST_NOTIFICATIONS permission for the media-controls
@@ -199,16 +232,38 @@ export async function loadAudio(
     ensureNotificationPermission();
     try {
       // showSeekForward/showSeekBackward are omitted: they show 10-second skip
-      // buttons which is not the right UX here. expo-audio's current API does
-      // not support skip-to-next/previous track buttons, so we show only the
-      // play/pause control from the lock screen.
+      // buttons which is not the right UX here. showPreviousTrack/showNextTrack
+      // are a PATCH to expo-audio (see patches/expo-audio+*.patch): they render
+      // prev/next buttons on the lock screen + notification and deliver presses to
+      // JS via the player's 'remoteCommand' event (wired below → _onRemoteCommand).
       player.setActiveForLockScreen(
         true,
         { title: title ?? 'Podcast', artist: 'Earmark' },
-        { showSeekForward: false, showSeekBackward: false }
+        {
+          showSeekForward: false,
+          showSeekBackward: false,
+          showPreviousTrack: true,
+          showNextTrack: true,
+        }
       );
     } catch (e) {
       log.warn('audio', 'setActiveForLockScreen FAILED', e instanceof Error ? e.message : String(e));
+    }
+
+    // Lock-screen / notification prev/next → app playlist navigation. The handler
+    // is registered by the Content View (setOnRemoteCommand), same pattern as
+    // _onTrackEnd. Fires even while the screen is locked.
+    try {
+      _remoteCommandSubscription = player.addListener('remoteCommand', ({ command }) => {
+        log.debug('audio', `remoteCommand: ${command}`);
+        // When the Content View is open it registers a handler (navigation-aware,
+        // keeps its UI in sync). Otherwise — only the MiniPlayerBar is showing —
+        // we advance in the background ourselves.
+        if (_onRemoteCommand) _onRemoteCommand(command);
+        else void advanceToAdjacentFileInBackground(command === 'next' ? 1 : -1);
+      });
+    } catch (e) {
+      log.warn('audio', 'remoteCommand listener FAILED', e instanceof Error ? e.message : String(e));
     }
   } catch (e) {
     throw new AudioServiceError(
@@ -227,6 +282,8 @@ export async function unloadAudio(): Promise<void> {
   const finalPosition = usePlaybackStore.getState().currentPosition;
   try {
     _statusSubscription?.remove();
+    _remoteCommandSubscription?.remove();
+    _remoteCommandSubscription = null;
     try { _player.clearLockScreenControls(); } catch {}
     // pause() BEFORE remove() — same Android quirk as stopPreview()
     try { _player.pause(); } catch {}
