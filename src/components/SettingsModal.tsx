@@ -12,7 +12,8 @@ import {
   setAiProvider, setAiEnabled, getHideMeaning, setHideMeaning,
   type TranscriptionEngine, type WhisperModelName, type ModelMirror, type AiProvider,
 } from '../services/settings';
-import { downloadModel, deleteModel, getDownloadedModels } from '../services/transcription/models';
+import { deleteModel, getDownloadedModels } from '../services/transcription/models';
+import { useModelDownloadStore } from '../store/modelDownloadStore';
 import { releaseWhisperContext } from '../services/transcription/localWhisper';
 import { isLocalEngineSupported } from '../services/transcription/support';
 import { exportBackup, importBackup } from '../services/backup';
@@ -41,7 +42,8 @@ import LogViewerModal from './LogViewerModal';
 // Constant for the app's lifetime — native modules can't appear at runtime.
 const LOCAL_SUPPORTED = isLocalEngineSupported();
 
-type Page = 'home' | 'engine' | 'tts' | 'ai' | 'data' | 'updates';
+export type SettingsPage = 'home' | 'engine' | 'tts' | 'ai' | 'data' | 'updates';
+type Page = SettingsPage;
 
 const PAGE_TITLES: Record<Page, string> = {
   home: '设置',
@@ -55,8 +57,8 @@ const PAGE_TITLES: Record<Page, string> = {
 // ─── SettingsModal — hub with sub-pages ───────────────────────────────────────
 
 export default function SettingsModal({
-  visible, onClose,
-}: { visible: boolean; onClose: () => void }) {
+  visible, onClose, initialPage,
+}: { visible: boolean; onClose: () => void; initialPage?: SettingsPage }) {
   const c = useTheme();
   const styles = useMemo(() => makeStyles(c), [c]);
   const insets = useSafeAreaInsets();
@@ -67,8 +69,13 @@ export default function SettingsModal({
   const [engine, setEngine] = useState<TranscriptionEngine>('local');
   const [activeModel, setActiveModel] = useState<WhisperModelName>('base.en');
   const [downloaded, setDownloaded] = useState<WhisperModelName[]>([]);
-  const [downloading, setDownloading] = useState<Partial<Record<WhisperModelName, number>>>({});
   const [mirror, setMirror] = useState<ModelMirror>('huggingface');
+
+  // Model downloads run through the global store so progress stays visible
+  // here AND on the Home banner, wherever the download was started from.
+  const dl = useModelDownloadStore();
+  const downloading: Partial<Record<WhisperModelName, number>> =
+    dl.status === 'downloading' && dl.model ? { [dl.model]: dl.progress } : {};
 
   // AI
   const [aiEnabled, setAiEnabledState] = useState(true);
@@ -124,10 +131,10 @@ export default function SettingsModal({
 
   useEffect(() => {
     if (visible) {
-      setPage('home');
+      setPage(initialPage ?? 'home');
       void refresh();
     }
-  }, [visible, refresh]);
+  }, [visible, refresh, initialPage]);
 
   // ── Handlers ────────────────────────────────────────────────────────────────
 
@@ -153,22 +160,22 @@ export default function SettingsModal({
   };
 
   const handleDownload = async (model: WhisperModelName) => {
-    setDownloading(prev => ({ ...prev, [model]: 0 }));
-    try {
-      await downloadModel(model, fraction =>
-        setDownloading(prev => ({ ...prev, [model]: fraction }))
-      );
-      setDownloaded(prev => [...prev, model]);
-      // First downloaded model becomes the active one automatically.
-      if (downloaded.length === 0) await handleSelectModel(model);
-    } catch (e) {
-      Alert.alert('下载失败', e instanceof Error ? e.message : '无法下载模型,请检查网络或切换下载源');
-    } finally {
-      setDownloading(prev => {
-        const next = { ...prev };
-        delete next[model];
-        return next;
-      });
+    const store = useModelDownloadStore.getState();
+    if (store.status === 'downloading') {
+      Alert.alert('请稍候', '已有一个模型正在下载,完成后再下载其他模型。');
+      return;
+    }
+    const ok = await store.start(model);
+    if (ok) {
+      // The store auto-activates the first model and may have flipped the
+      // mirror — re-read persisted state instead of guessing.
+      const [models, settings] = await Promise.all([getDownloadedModels(), getSettings()]);
+      setDownloaded(models);
+      setActiveModel(settings.whisperModel);
+      setMirror(settings.modelMirror);
+    } else {
+      const err = useModelDownloadStore.getState().error;
+      Alert.alert('下载失败', err ?? '无法下载模型,请检查网络后重试');
     }
   };
 

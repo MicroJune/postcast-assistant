@@ -148,7 +148,7 @@ export default function EnginePage({
             )}
           </View>
           {!recommendedDownloaded && (
-            <Hint>中国大陆用户下载卡住时,请到下方「高级选项」切换为国内镜像。</Hint>
+            <Hint>下载源会自动选择可用的镜像;如仍有问题,可到下方「高级选项」手动切换。</Hint>
           )}
 
           <Pressable style={styles.advancedToggle} onPress={() => setAdvanced(a => !a)}>
@@ -209,7 +209,7 @@ export default function EnginePage({
                 value={mirror}
                 onChange={onMirror}
               />
-              <Hint>只影响一次性的模型下载,中国大陆用户请选「国内镜像」。</Hint>
+              <Hint>只影响一次性的模型下载。下载时会自动探测并切换到可用的源,一般无需手动改。</Hint>
             </>
           )}
         </>
@@ -224,7 +224,7 @@ export default function EnginePage({
             placeholder="粘贴 API Key,输入完自动保存"
             value={volcKey}
             onSave={onSaveVolcKey}
-            hint={'获取方式:打开 console.volcengine.com/speech/app 创建应用,开通「大模型录音文件识别」和「语音合成大模型」,复制该应用的 API Key 粘贴到上面。有免费额度,个人使用基本够用。'}
+            hint={'获取方式:打开 console.volcengine.com/speech/app 创建应用,开通「大模型录音文件识别」和「语音合成大模型」,复制该应用的 API Key 粘贴到上面。有免费额度,个人使用基本够用。\n\n安全建议:用只授予语音权限的 IAM 子账号创建 Key(泄漏可单独吊销,不影响主账号),并在控制台「费用中心」设置用量告警。Key 只保存在手机的安全存储中,不会上传。'}
           />
         </>
       )}

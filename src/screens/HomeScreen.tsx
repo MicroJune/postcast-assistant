@@ -7,8 +7,20 @@ import type { HomeStackParamList, Category } from '../types';
 import type { Palette } from '../constants/colors';
 import { useTheme } from '../theme/ThemeProvider';
 import { useAudioFilesStore } from '../store/audioFilesStore';
-import SettingsModal from '../components/SettingsModal';
+import { useModelDownloadStore } from '../store/modelDownloadStore';
+import SettingsModal, { type SettingsPage } from '../components/SettingsModal';
 import CategoryNameModal from '../components/CategoryNameModal';
+import DraggableFab from '../components/DraggableFab';
+import WelcomeModal from '../components/WelcomeModal';
+import ModelDownloadBanner from '../components/ModelDownloadBanner';
+import { getApiKeys } from '../services/config';
+import { getOnboardingDone, setOnboardingDone, setTranscriptionEngine } from '../services/settings';
+import { getDownloadedModels, getModelInfo } from '../services/transcription/models';
+import { isLocalEngineSupported } from '../services/transcription/support';
+
+const LOCAL_SUPPORTED = isLocalEngineSupported();
+// The onboarding card offers exactly one model — no decision fatigue.
+const ONBOARDING_MODEL = 'base.en' as const;
 
 type Props = NativeStackScreenProps<HomeStackParamList, 'HomeScreen'>;
 
@@ -56,6 +68,8 @@ export default function HomeScreen({ navigation }: Props) {
   const c = useTheme();
   const styles = useMemo(() => makeStyles(c), [c]);
   const [settingsVisible, setSettingsVisible] = useState(false);
+  const [settingsPage, setSettingsPage] = useState<SettingsPage | undefined>(undefined);
+  const [welcomeVisible, setWelcomeVisible] = useState(false);
   const [nameModal, setNameModal] = useState<{ mode: 'create' } | { mode: 'rename'; category: Category } | null>(null);
   const { audioFiles, categories, loadAudioFiles, loadCategories } = useAudioFilesStore();
 
@@ -63,6 +77,44 @@ export default function HomeScreen({ navigation }: Props) {
     loadAudioFiles();
     loadCategories();
   }, []);
+
+  // First-launch welcome card. Anyone with prior signs of use (a downloaded
+  // model, a cloud key, imported files) is grandfathered in silently.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      if (await getOnboardingDone()) return;
+      const [models, keys] = await Promise.all([getDownloadedModels(), getApiKeys()]);
+      await useAudioFilesStore.getState().loadAudioFiles();
+      const hasFiles = useAudioFilesStore.getState().audioFiles.length > 0;
+      if (models.length > 0 || keys.volcApiKey !== '' || hasFiles) {
+        await setOnboardingDone();
+        return;
+      }
+      if (!cancelled) setWelcomeVisible(true);
+    })();
+    return () => { cancelled = true; };
+  }, []);
+
+  const closeWelcome = useCallback(() => {
+    setWelcomeVisible(false);
+    void setOnboardingDone();
+  }, []);
+
+  const handleWelcomeDownload = useCallback(() => {
+    closeWelcome();
+    // Fire-and-forget: the download banner takes over progress display.
+    void useModelDownloadStore.getState().start(ONBOARDING_MODEL);
+  }, [closeWelcome]);
+
+  const handleWelcomeCloudKey = useCallback(() => {
+    closeWelcome();
+    // They declared they have a key — switch to cloud and land on the page
+    // with the key input.
+    void setTranscriptionEngine('cloud');
+    setSettingsPage('engine');
+    setSettingsVisible(true);
+  }, [closeWelcome]);
 
   useEffect(() => {
     navigation.setOptions({
@@ -127,6 +179,7 @@ export default function HomeScreen({ navigation }: Props) {
 
   return (
     <View style={[styles.screen, { paddingBottom: insets.bottom }]}>
+      <ModelDownloadBanner />
       <FlatList
         data={categories}
         keyExtractor={item => String(item.id)}
@@ -156,17 +209,30 @@ export default function HomeScreen({ navigation }: Props) {
         }
       />
 
-      <Pressable
-        style={[styles.fab, { bottom: insets.bottom + 24 }]}
+      <DraggableFab
+        style={styles.fab}
+        bottomOffset={insets.bottom + 24}
         onPress={() => setNameModal({ mode: 'create' })}
       >
         <Ionicons name="folder-open" size={26} color="#fff" />
         <View style={styles.fabPlusBadge}>
           <Ionicons name="add" size={14} color="#fff" />
         </View>
-      </Pressable>
+      </DraggableFab>
 
-      <SettingsModal visible={settingsVisible} onClose={() => setSettingsVisible(false)} />
+      <SettingsModal
+        visible={settingsVisible}
+        initialPage={settingsPage}
+        onClose={() => { setSettingsVisible(false); setSettingsPage(undefined); }}
+      />
+      <WelcomeModal
+        visible={welcomeVisible}
+        localSupported={LOCAL_SUPPORTED}
+        sizeMB={getModelInfo(ONBOARDING_MODEL).sizeMB}
+        onDownload={handleWelcomeDownload}
+        onLater={closeWelcome}
+        onCloudKey={handleWelcomeCloudKey}
+      />
       <CategoryNameModal
         visible={nameModal !== null}
         title={nameModal?.mode === 'rename' ? 'Rename Category' : 'New Category'}
@@ -184,7 +250,8 @@ export default function HomeScreen({ navigation }: Props) {
 function makeStyles(c: Palette) {
   return StyleSheet.create({
   screen:       { flex: 1, backgroundColor: c.background },
-  list:         { padding: 16, flexGrow: 1 },
+  // paddingBottom clears the FAB's default spot so the last card stays readable
+  list:         { padding: 16, paddingBottom: 96, flexGrow: 1 },
 
   card:         { flexDirection: 'row', alignItems: 'center', backgroundColor: c.surface, borderRadius: 12, padding: 14, marginBottom: 10 },
   cardIcon:     { width: 44, height: 44, borderRadius: 10, backgroundColor: c.primaryLight, justifyContent: 'center', alignItems: 'center', marginRight: 12 },
@@ -194,7 +261,7 @@ function makeStyles(c: Palette) {
 
   hint:         { fontSize: 13, color: c.textSecondary, textAlign: 'center', marginTop: 24, paddingHorizontal: 32, lineHeight: 19 },
 
-  fab:          { position: 'absolute', right: 24, width: 56, height: 56, borderRadius: 28, backgroundColor: c.primary, justifyContent: 'center', alignItems: 'center', elevation: 6, shadowColor: c.primary, shadowOpacity: 0.4, shadowRadius: 8, shadowOffset: { width: 0, height: 4 } },
+  fab:          { backgroundColor: c.primary, elevation: 6, shadowColor: c.primary, shadowOpacity: 0.4, shadowRadius: 8, shadowOffset: { width: 0, height: 4 } },
   fabPlusBadge: { position: 'absolute', top: 10, right: 10, width: 18, height: 18, borderRadius: 9, backgroundColor: c.primary, borderWidth: 1.5, borderColor: '#fff', justifyContent: 'center', alignItems: 'center' },
   });
 }

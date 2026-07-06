@@ -81,7 +81,7 @@ export default function AiPage({
               placeholder="粘贴方舟 API Key,输入完自动保存"
               value={arkKey}
               onSave={onSaveArkKey}
-              hint={'注意:方舟和「语音」是两套独立的 Key,转写页填的语音 Key 在这里不能用。获取方式:console.volcengine.com/ark → API Key 管理 创建,并在「开通管理」里开通 Doubao-Seed-1.6-flash 模型。'}
+              hint={'注意:方舟和「语音」是两套独立的 Key,转写页填的语音 Key 在这里不能用。获取方式:console.volcengine.com/ark → API Key 管理 创建,并在「开通管理」里开通 Doubao-Seed-1.6-flash 模型。\n\n安全建议:用只授予方舟权限的 IAM 子账号创建 Key,并在控制台设置用量告警。'}
             />
           ) : (
             <KeyInput

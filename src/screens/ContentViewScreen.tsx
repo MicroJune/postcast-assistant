@@ -15,12 +15,10 @@ import { useAudioFilesStore } from '../store/audioFilesStore';
 import { useLibraryStore } from '../store/libraryStore';
 import {
   loadAudio, unloadAudio, play, pause, seekTo,
-  seekToWord as audioSeekToWord, setPlaybackRate, setOnTrackEnd,
+  seekToWord as audioSeekToWord, setPlaybackRate, setOnTrackEnd, setOnRemoteCommand,
 } from '../services/audio';
 import { formatPosition, formatDuration } from '../utils/timeFormat';
-import { sortFiles } from '../utils/fileSort';
-import { getFileSortMode, type FileSortMode } from '../services/settings';
-import { getAudioFileSize } from '../services/filePicker';
+import { orderedCategoryFiles, resolveAdjacentFile } from '../services/playlistNavigation';
 import { lookupWord } from '../services/dictionary';
 import { log } from '../utils/logger';
 import SuggestionsModal from '../components/SuggestionsModal';
@@ -397,41 +395,17 @@ export default function ContentViewScreen({ route, navigation }: Props) {
   const scrollIndicatorRef = useRef<ScrollIndicatorHandle>(null);
   const lastActiveSegmentRef = useRef(-1);
   const autoPlayRef = useRef(false); // set when advancing to the next file in 'all' mode
-  const sortModeRef = useRef<FileSortMode>('date');
   const [suggestionsVisible, setSuggestionsVisible] = useState(false);
 
-  // Keep the playlist order in sync with however the category screen is sorted,
-  // so sequential playback advances in the order the user actually sees.
-  useEffect(() => {
-    void getFileSortMode().then(m => { sortModeRef.current = m; });
-  }, []);
-
-  // The current category's ready files, in the order the category screen shows.
-  // Shared by the prev/next buttons and the auto-advance ('all') handler.
-  const orderedCategoryFiles = useCallback((): AudioFile[] => {
-    const cat = audioFile?.categoryId ?? null;
-    const inCat = audioFiles.filter(f => f.categoryId === cat && f.status === 'ready');
-    const sizes = new Map<number, number>();
-    if (sortModeRef.current === 'size') {
-      for (const f of inCat) {
-        try { sizes.set(f.id, f.uri ? getAudioFileSize(f.uri) : 0); } catch { sizes.set(f.id, 0); }
-      }
-    }
-    return sortFiles(inCat, sortModeRef.current, sizes);
-  }, [audioFile?.categoryId, audioFiles]);
-
   // Manual previous/next file. Wraps around (it's a loop) and auto-plays the
-  // file it lands on — same as when a track ends in 'all' mode.
-  const goToAdjacentFile = useCallback((dir: 1 | -1) => {
-    const ordered = orderedCategoryFiles();
-    if (ordered.length <= 1) return;
-    const idx = ordered.findIndex(f => f.id === audioFileId);
-    if (idx < 0) return;
-    const target = ordered[(idx + dir + ordered.length) % ordered.length];
-    if (target.id === audioFileId) return;
+  // file it lands on — same as when a track ends in 'all' mode. Ordering comes
+  // from the shared playlistNavigation module (same as the lock-screen path).
+  const goToAdjacentFile = useCallback(async (dir: 1 | -1) => {
+    const target = await resolveAdjacentFile(audioFileId, dir);
+    if (!target) return;
     autoPlayRef.current = true;
     navigation.setParams({ audioFileId: target.id });
-  }, [orderedCategoryFiles, audioFileId, navigation]);
+  }, [audioFileId, navigation]);
 
   // Cheap check (no file-size I/O) for whether prev/next is even possible.
   const canNavigateFiles = useMemo(
@@ -459,9 +433,9 @@ export default function ContentViewScreen({ route, navigation }: Props) {
   // screen shows — and auto-play it. Wraps around at the end (it's a loop), so
   // playback never gets stuck on the first or last file.
   useEffect(() => {
-    setOnTrackEnd(() => {
+    setOnTrackEnd(async () => {
       if (usePlaybackStore.getState().repeatMode !== 'all') return;
-      const ordered = orderedCategoryFiles();
+      const ordered = await orderedCategoryFiles(audioFileId);
       if (ordered.length === 0) return;
       const idx = ordered.findIndex(f => f.id === audioFileId);
       if (idx < 0) return;
@@ -475,7 +449,17 @@ export default function ContentViewScreen({ route, navigation }: Props) {
       navigation.setParams({ audioFileId: next.id });
     });
     return () => setOnTrackEnd(null);
-  }, [audioFileId, orderedCategoryFiles, navigation]);
+  }, [audioFileId, navigation]);
+
+  // Lock-screen / notification prev/next buttons → same file navigation as the
+  // in-app prev/next buttons. Works while the screen is locked (the Content View
+  // stays mounted). goToAdjacentFile wraps around and auto-plays the target.
+  useEffect(() => {
+    setOnRemoteCommand(command => {
+      void goToAdjacentFile(command === 'next' ? 1 : -1);
+    });
+    return () => setOnRemoteCommand(null);
+  }, [goToAdjacentFile]);
 
   // Prepare flat list data — recomputed only when transcript changes
   const segmentItems = useMemo<SegmentItem[]>(() => {

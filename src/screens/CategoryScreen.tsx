@@ -14,15 +14,20 @@ import { pickAudioFiles, getAudioFileSize } from '../services/filePicker';
 import { transcribeAndSave } from '../services/transcription';
 import { getApiKeys } from '../services/config';
 import {
-  getSettings, getFileSortMode, setFileSortMode, type FileSortMode,
+  getSettings, setFileSortMode, getFileSortMode, setTranscriptionEngine,
+  type FileSortMode, type WhisperModelName,
 } from '../services/settings';
-import { isModelDownloaded } from '../services/transcription/models';
+import { isModelDownloaded, getModelInfo } from '../services/transcription/models';
+import { useModelDownloadStore } from '../store/modelDownloadStore';
 import { formatDuration, formatRelativeDate } from '../utils/timeFormat';
 import { sortFiles } from '../utils/fileSort';
 import { deleteAudioFileAndItems, previewAudioFileDeletion } from '../services/fileDeletion';
 import { deleteOriginalFiles, isOriginalCleanupSupported } from '../services/originalCleanup';
-import SettingsModal from '../components/SettingsModal';
+import SettingsModal, { type SettingsPage } from '../components/SettingsModal';
 import MoveToCategoryModal from '../components/MoveToCategoryModal';
+import ModelDownloadSheet from '../components/ModelDownloadSheet';
+import ModelDownloadBanner from '../components/ModelDownloadBanner';
+import DraggableFab from '../components/DraggableFab';
 
 type Props = NativeStackScreenProps<HomeStackParamList, 'CategoryView'>;
 
@@ -177,6 +182,10 @@ export default function CategoryScreen({ navigation, route }: Props) {
   const c = useTheme();
   const styles = useMemo(() => makeStyles(c), [c]);
   const [settingsVisible, setSettingsVisible] = useState(false);
+  const [settingsPage, setSettingsPage] = useState<SettingsPage | undefined>(undefined);
+  // Missing-model sheet, remembering which files the user wanted transcribed
+  // so the queue auto-resumes once the download lands.
+  const [modelSheet, setModelSheet] = useState<{ ids: number[]; model: WhisperModelName } | null>(null);
   const [moveVisible, setMoveVisible] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [query, setQuery] = useState('');
@@ -272,17 +281,18 @@ export default function CategoryScreen({ navigation, route }: Props) {
 
   // ── Transcription (manual start) ────────────────────────────────────────────
 
-  // Returns true when the configured engine is ready to transcribe.
-  // Otherwise opens Settings with an explanation.
-  const ensureEngineReady = useCallback(async (): Promise<boolean> => {
+  // Returns true when the configured engine is ready to transcribe. A missing
+  // model opens the download sheet (remembering `ids` so the transcription
+  // resumes by itself); a missing cloud key opens Settings with an explanation.
+  const ensureEngineReady = useCallback(async (ids: number[]): Promise<boolean> => {
     const settings = await getSettings();
     if (settings.transcriptionEngine === 'local') {
       if (await isModelDownloaded(settings.whisperModel)) return true;
-      Alert.alert(
-        '还差一步:下载语音模型',
-        '离线转写需要先下载一个语音模型(一次性,之后完全离线)。\n\n打开 设置 → 转写引擎,点「下载」即可。'
-      );
-      setSettingsVisible(true);
+      if (useModelDownloadStore.getState().status === 'downloading') {
+        Alert.alert('模型正在下载', '语音模型下载完成后即可转写,请稍候。');
+        return false;
+      }
+      setModelSheet({ ids, model: settings.whisperModel });
       return false;
     }
     const keys = await getApiKeys();
@@ -291,6 +301,7 @@ export default function CategoryScreen({ navigation, route }: Props) {
       '还差一步:填写 API Key',
       '云端转写需要火山引擎语音 API Key。\n\n打开 设置 → 转写引擎,按页面指引填写;或切换为离线转写。'
     );
+    setSettingsPage('engine');
     setSettingsVisible(true);
     return false;
   }, []);
@@ -298,7 +309,7 @@ export default function CategoryScreen({ navigation, route }: Props) {
   // Sequential queue — whisper can't run files in parallel anyway. Failures
   // mark the file 'error' (done inside transcribeAndSave) and the queue moves on.
   const runTranscriptionQueue = useCallback(async (ids: number[]) => {
-    if (!(await ensureEngineReady())) return;
+    if (!(await ensureEngineReady(ids))) return;
     for (const id of ids) {
       const file = useAudioFilesStore.getState().audioFiles.find(f => f.id === id);
       // Skip backup-restored placeholders (empty uri) — they need the audio
@@ -311,6 +322,24 @@ export default function CategoryScreen({ navigation, route }: Props) {
       }
     }
   }, [ensureEngineReady]);
+
+  // Sheet: download here, then auto-resume the transcription the user asked for.
+  const handleSheetDownload = useCallback(async () => {
+    if (!modelSheet) return;
+    const { ids, model } = modelSheet;
+    setModelSheet(null);
+    const ok = await useModelDownloadStore.getState().start(model);
+    // runTranscriptionQueue re-checks readiness via getState(), so this is
+    // safe even if the user has navigated elsewhere meanwhile.
+    if (ok && ids.length > 0) void runTranscriptionQueue(ids);
+  }, [modelSheet, runTranscriptionQueue]);
+
+  const handleSheetUseCloud = useCallback(() => {
+    setModelSheet(null);
+    void setTranscriptionEngine('cloud');
+    setSettingsPage('engine');
+    setSettingsVisible(true);
+  }, []);
 
   const handleTranscribeSelected = useCallback(() => {
     const ids = [...selectedIds].filter(id => {
@@ -423,6 +452,7 @@ export default function CategoryScreen({ navigation, route }: Props) {
 
   return (
     <View style={[styles.screen, { paddingBottom: insets.bottom }]}>
+      <ModelDownloadBanner />
       {/* Search + sort */}
       <View style={styles.toolbar}>
         <View style={styles.searchBox}>
@@ -477,11 +507,11 @@ export default function CategoryScreen({ navigation, route }: Props) {
       />
 
       {!isSelecting && (
-        <Pressable style={[styles.fab, { bottom: insets.bottom + 24 }]} onPress={handleAddFiles} disabled={importing}>
+        <DraggableFab style={styles.fab} bottomOffset={insets.bottom + 24} onPress={handleAddFiles} disabled={importing}>
           {importing
             ? <ActivityIndicator color="#fff" />
             : <Ionicons name="add" size={32} color="#fff" />}
-        </Pressable>
+        </DraggableFab>
       )}
 
       {/* Delete progress overlay */}
@@ -502,7 +532,18 @@ export default function CategoryScreen({ navigation, route }: Props) {
         </View>
       )}
 
-      <SettingsModal visible={settingsVisible} onClose={() => setSettingsVisible(false)} />
+      <SettingsModal
+        visible={settingsVisible}
+        initialPage={settingsPage}
+        onClose={() => { setSettingsVisible(false); setSettingsPage(undefined); }}
+      />
+      <ModelDownloadSheet
+        visible={modelSheet !== null}
+        sizeMB={modelSheet ? getModelInfo(modelSheet.model).sizeMB : 0}
+        onDownload={() => void handleSheetDownload()}
+        onUseCloud={handleSheetUseCloud}
+        onClose={() => setModelSheet(null)}
+      />
       <MoveToCategoryModal
         visible={moveVisible}
         categories={categories}
@@ -519,7 +560,8 @@ export default function CategoryScreen({ navigation, route }: Props) {
 function makeStyles(c: Palette) {
   return StyleSheet.create({
   screen:         { flex: 1, backgroundColor: c.background },
-  list:           { padding: 16, paddingTop: 8, flexGrow: 1 },
+  // paddingBottom clears the FAB's default spot so the last card stays readable
+  list:           { padding: 16, paddingTop: 8, paddingBottom: 96, flexGrow: 1 },
 
   toolbar:        { flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 16, paddingTop: 10 },
   searchBox:      { flex: 1, flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: c.surface, borderRadius: 10, paddingHorizontal: 10, borderWidth: 1, borderColor: c.border },
@@ -544,7 +586,7 @@ function makeStyles(c: Palette) {
 
   reorderCol:     { marginLeft: 6, alignItems: 'center', gap: 6 },
 
-  fab:            { position: 'absolute', right: 24, width: 56, height: 56, borderRadius: 28, backgroundColor: c.primary, justifyContent: 'center', alignItems: 'center', elevation: 6, shadowColor: c.primary, shadowOpacity: 0.4, shadowRadius: 8, shadowOffset: { width: 0, height: 4 } },
+  fab:            { backgroundColor: c.primary, elevation: 6, shadowColor: c.primary, shadowOpacity: 0.4, shadowRadius: 8, shadowOffset: { width: 0, height: 4 } },
 
   progressOverlay:{ position: 'absolute', left: 0, right: 0, bottom: 0, top: 0, backgroundColor: 'rgba(0,0,0,0.25)', justifyContent: 'flex-end', padding: 16 },
   progressCard:   { flexDirection: 'row', alignItems: 'center', gap: 12, backgroundColor: c.surface, borderRadius: 14, padding: 16, elevation: 8 },
