@@ -40,7 +40,7 @@ index 86880d9..97b8828 100644
  
  enum class InterruptionMode(val value: String) : Enumerable {
 diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
-index 196a5d5..afa04c5 100644
+index 196a5d5..5c7c060 100644
 --- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
 +++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioControlsService.kt
 @@ -90,6 +90,10 @@ class AudioControlsService : MediaSessionService() {
@@ -96,15 +96,15 @@ index 196a5d5..afa04c5 100644
      val session = mediaSession ?: return
      val mediaButtons = mutableListOf<CommandButton>()
  
-+    // Add previous-track button if enabled. Uses the standard SEEK_TO_PREVIOUS
-+    // player command so the system UI treats it as a real prev button; the
-+    // session's ForwardingPlayer turns the press into a JS 'remoteCommand'.
++    // Add previous-track button if enabled. Uses a custom SESSION command so it
++    // renders regardless of player command availability; onCustomCommand forwards
++    // the press to JS as a 'remoteCommand' event.
 +    if (currentOptions?.showPreviousTrack == true) {
 +      mediaButtons.add(
 +        CommandButton.Builder(CommandButton.ICON_PREVIOUS)
 +          .setDisplayName("Previous")
 +          .setEnabled(true)
-+          .setPlayerCommand(Player.COMMAND_SEEK_TO_PREVIOUS)
++          .setSessionCommand(SessionCommand(ACTION_PREVIOUS, Bundle.EMPTY))
 +          .setSlots(CommandButton.SLOT_BACK)
 +          .build()
 +      )
@@ -113,18 +113,17 @@ index 196a5d5..afa04c5 100644
      // Add seek backward button if enabled
      if (currentOptions?.showSeekBackward == true) {
        mediaButtons.add(
-@@ -274,6 +316,19 @@ class AudioControlsService : MediaSessionService() {
+@@ -274,6 +316,18 @@ class AudioControlsService : MediaSessionService() {
        )
      }
  
-+    // Add next-track button if enabled. Uses the standard SEEK_TO_NEXT player
-+    // command (see the previous-track button above).
++    // Add next-track button if enabled (custom session command, see prev above).
 +    if (currentOptions?.showNextTrack == true) {
 +      mediaButtons.add(
 +        CommandButton.Builder(CommandButton.ICON_NEXT)
 +          .setDisplayName("Next")
 +          .setEnabled(true)
-+          .setPlayerCommand(Player.COMMAND_SEEK_TO_NEXT)
++          .setSessionCommand(SessionCommand(ACTION_NEXT, Bundle.EMPTY))
 +          .setSlots(CommandButton.SLOT_FORWARD)
 +          .build()
 +      )
@@ -133,70 +132,25 @@ index 196a5d5..afa04c5 100644
      session.setCustomLayout(mediaButtons)
      session.setMediaButtonPreferences(mediaButtons)
    }
-@@ -322,15 +377,55 @@ class AudioControlsService : MediaSessionService() {
+@@ -371,7 +425,7 @@ class AudioControlsService : MediaSessionService() {
+           updateMetadata(metadata)
+         }
+         val session = MediaSession.Builder(context, sessionPlayer)
+-          .setCallback(AudioMediaSessionCallback())
++          .setCallback(AudioMediaSessionCallback(player))
+           .build()
  
-   private fun resolveSessionPlayer(player: AudioPlayer, options: AudioLockScreenOptions?): Player {
-     val isLive = options?.isLiveStream ?: player.isLive
--    if (!isLive) {
--      return player.ref
--    }
--
-+    val showPrevious = options?.showPreviousTrack == true
-+    val showNext = options?.showNextTrack == true
-+
-+    // (Patched) Wrap the real ExoPlayer so the media session can offer previous /
-+    // next TRACK buttons on the lock screen and notification. A single player has
-+    // no next/previous media item, so we:
-+    //   1. advertise the track-navigation commands (getAvailableCommands) — this
-+    //      is what makes the system UI actually render + enable the buttons, and
-+    //   2. intercept the seek-to-next/previous calls and forward them to JS as a
-+    //      'remoteCommand' event instead of performing a media-item seek.
-+    // The app (Content View) turns that event into "load the adjacent file".
-     return object : ForwardingPlayer(player.ref) {
-       override fun getAvailableCommands(): Player.Commands {
--        return super.getAvailableCommands().buildUpon()
--          .remove(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
--          .build()
-+        val builder = super.getAvailableCommands().buildUpon()
-+        if (isLive) {
-+          builder.remove(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
-+        }
-+        if (showPrevious) {
-+          builder.add(Player.COMMAND_SEEK_TO_PREVIOUS)
-+          builder.add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-+        }
-+        if (showNext) {
-+          builder.add(Player.COMMAND_SEEK_TO_NEXT)
-+          builder.add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
-+        }
-+        return builder.build()
-+      }
-+
-+      // ForwardingPlayer.isCommandAvailable() delegates to the wrapped player,
-+      // which would bypass the getAvailableCommands() override above — keep them
-+      // consistent so command checks agree with what we advertise.
-+      override fun isCommandAvailable(command: Int): Boolean =
-+        availableCommands.contains(command)
-+
-+      // Some system UIs gate the button's enabled state on these.
-+      override fun hasNextMediaItem(): Boolean = if (showNext) true else super.hasNextMediaItem()
-+      override fun hasPreviousMediaItem(): Boolean = if (showPrevious) true else super.hasPreviousMediaItem()
-+
-+      override fun seekToNext() {
-+        if (showNext) player.emitRemoteCommand("next") else super.seekToNext()
-+      }
-+      override fun seekToNextMediaItem() {
-+        if (showNext) player.emitRemoteCommand("next") else super.seekToNextMediaItem()
-+      }
-+      override fun seekToPrevious() {
-+        if (showPrevious) player.emitRemoteCommand("previous") else super.seekToPrevious()
-+      }
-+      override fun seekToPreviousMediaItem() {
-+        if (showPrevious) player.emitRemoteCommand("previous") else super.seekToPreviousMediaItem()
-       }
-     }
-   }
-@@ -558,6 +653,8 @@ class AudioControlsService : MediaSessionService() {
+         // Replace the basic media session with a session connected to our playback service.
+@@ -452,7 +506,7 @@ class AudioControlsService : MediaSessionService() {
+           updateMetadata(metadata)
+         }
+         val session = MediaSession.Builder(context, sessionPlayer)
+-          .setCallback(AudioMediaSessionCallback())
++          .setCallback(AudioMediaSessionCallback(player))
+           .build()
+ 
+         player.mediaSession.release()
+@@ -558,6 +612,8 @@ class AudioControlsService : MediaSessionService() {
  
      const val ACTION_SEEK_FORWARD = "expo.modules.audio.action.SEEK_FORWARD"
      const val ACTION_SEEK_BACKWARD = "expo.modules.audio.action.SEEK_BACKWARD"
@@ -206,31 +160,63 @@ index 196a5d5..afa04c5 100644
      const val SEEK_INTERVAL_MS = 10000L
    }
 diff --git a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioMediaSessionCallback.kt b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioMediaSessionCallback.kt
-index 839aaef..1fd1241 100644
+index 839aaef..11b5646 100644
 --- a/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioMediaSessionCallback.kt
 +++ b/node_modules/expo-audio/android/src/main/java/expo/modules/audio/service/AudioMediaSessionCallback.kt
-@@ -24,11 +24,16 @@ class AudioMediaSessionCallback : MediaSession.Callback {
+@@ -8,9 +8,15 @@ import androidx.media3.session.SessionResult
+ import androidx.annotation.OptIn
+ import androidx.media3.common.util.UnstableApi
+ import com.google.common.util.concurrent.ListenableFuture
++import expo.modules.audio.AudioPlayer
+ 
++// `player` is the expo-audio SharedObject for the active track. Track-navigation
++// button presses (previous / next) are custom SESSION commands — they render as
++// media-button-preference buttons regardless of player command availability, and
++// on press are forwarded to JS via the player (expo-audio has no native concept
++// of a "next file" — that lives in the app's own playlist logic).
+ @OptIn(UnstableApi::class)
+-class AudioMediaSessionCallback : MediaSession.Callback {
++class AudioMediaSessionCallback(private val player: AudioPlayer? = null) : MediaSession.Callback {
+   override fun onConnect(
+     session: MediaSession,
+     controller: MediaSession.ControllerInfo
+@@ -24,7 +30,11 @@ class AudioMediaSessionCallback : MediaSession.Callback {
              .add(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
              .add(Player.COMMAND_SEEK_FORWARD)
              .add(Player.COMMAND_SEEK_BACK)
 -            // Remove track navigation commands
--            .remove(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
--            .remove(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
--            .remove(Player.COMMAND_SEEK_TO_PREVIOUS)
--            .remove(Player.COMMAND_SEEK_TO_NEXT)
-+            // (Patched) Grant track-navigation commands so the system UI (lock
-+            // screen + notification) shows functional previous/next buttons. The
-+            // session player is a ForwardingPlayer that advertises these commands
-+            // only when the app enabled them and turns a press into a JS
-+            // 'remoteCommand' event instead of an actual media-item seek
-+            // (see AudioControlsService.resolveSessionPlayer).
-+            .add(Player.COMMAND_SEEK_TO_PREVIOUS)
-+            .add(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
-+            .add(Player.COMMAND_SEEK_TO_NEXT)
-+            .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
++            // Remove the standard track-navigation player commands: a single
++            // player has no next/previous media item, so letting the system draw
++            // the standard buttons would produce dead controls. Our previous/next
++            // buttons are custom session commands instead (see below + the
++            // custom layout in AudioControlsService).
+             .remove(Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM)
+             .remove(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
+             .remove(Player.COMMAND_SEEK_TO_PREVIOUS)
+@@ -35,6 +45,9 @@ class AudioMediaSessionCallback : MediaSession.Callback {
+           MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+             .add(SessionCommand(AudioControlsService.ACTION_SEEK_BACKWARD, Bundle.EMPTY))
+             .add(SessionCommand(AudioControlsService.ACTION_SEEK_FORWARD, Bundle.EMPTY))
++            // (Patched) Track navigation as custom session commands.
++            .add(SessionCommand(AudioControlsService.ACTION_PREVIOUS, Bundle.EMPTY))
++            .add(SessionCommand(AudioControlsService.ACTION_NEXT, Bundle.EMPTY))
              .build()
          )
-         .setAvailableSessionCommands(
+         .build()
+@@ -56,6 +69,13 @@ class AudioMediaSessionCallback : MediaSession.Callback {
+       AudioControlsService.ACTION_SEEK_BACKWARD -> {
+         session.player.seekTo(session.player.currentPosition - AudioControlsService.SEEK_INTERVAL_MS)
+       }
++      // (Patched) Forward track navigation to JS; the app loads the adjacent file.
++      AudioControlsService.ACTION_PREVIOUS -> {
++        player?.emitRemoteCommand("previous")
++      }
++      AudioControlsService.ACTION_NEXT -> {
++        player?.emitRemoteCommand("next")
++      }
+     }
+     return super.onCustomCommand(session, controller, command, args)
+   }
 diff --git a/node_modules/expo-audio/build/AudioConstants.d.ts b/node_modules/expo-audio/build/AudioConstants.d.ts
 index cfd92ad..d326b14 100644
 --- a/node_modules/expo-audio/build/AudioConstants.d.ts
